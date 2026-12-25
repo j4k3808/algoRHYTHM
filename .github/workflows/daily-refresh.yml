@@ -1,0 +1,39 @@
+name: Daily chart refresh
+
+on:
+  schedule:
+    - cron: '0 6 * * *'   # every day at 06:00 UTC
+  workflow_dispatch:        # manual "Run workflow" button too
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Rebuild the Top 99
+        env:
+          SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+          SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
+          SOUNDCLOUD_CLIENT_ID: ${{ secrets.SOUNDCLOUD_CLIENT_ID }}
+          SOUNDCLOUD_CLIENT_SECRET: ${{ secrets.SOUNDCLOUD_CLIENT_SECRET }}
+          VOTE_WORKER_URL: ${{ vars.VOTE_WORKER_URL }}   # optional: bake live vote counts into the seed
+        run: python scripts/refresh.py
+      - name: Commit if changed
+        run: |
+          git config user.name "algarhythm-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add index.html tracks.json
+          if git diff --cached --quiet; then
+            echo "No changes today."
+          else
+            git commit -m "Daily refresh: $(date -u +%F)"
+            git push
+          fi
