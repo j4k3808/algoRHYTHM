@@ -40,7 +40,16 @@ Playback uses SoundCloud's Widget API, which needs no key in the browser. But th
 3. Without them the build falls back to SoundCloud's public web client id (works today, can expire);
    with them it uses the official OAuth API. Never commit these values — they live in GitHub Secrets only.
 
-### 5. That's it
+### 5. (Optional, 10 minutes) One-click votes — Cloudflare Worker
+Hat tips / shoes save per browser by default. For votes that count for everyone (no login), deploy the
+little worker in `worker/` (free tier — full steps in `worker/README.md`):
+1. dash.cloudflare.com → Workers & Pages → Create Worker → paste `worker/vote-worker.js` → Deploy.
+2. Create a KV namespace and bind it to the Worker as `VOTES`.
+3. Paste the Worker URL into `VOTE_API` at the top of `index.html`.
+4. Optional: add a repo **variable** `VOTE_WORKER_URL` (same URL) so the daily build bakes the counts in.
+Without this step, votes stay per-browser (localStorage) and nothing breaks.
+
+### 6. That's it
 The workflow in `.github/workflows/daily-refresh.yml` runs every day:
 
 1. Harvests fresh releases from **Deezer** and **iTunes**.

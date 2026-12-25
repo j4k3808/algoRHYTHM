@@ -1,0 +1,11 @@
+# local secrets / scratch - never commit
+.sc_client_id
+.sc_client_secret
+.env
+*.local
+__pycache__/
+studio_exec_*.py
+.unsloth_sandbox/
+.unsloth_attachments/
+.unsloth_tool_output/
+unsloth-tmp/

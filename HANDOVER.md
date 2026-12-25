@@ -116,8 +116,26 @@ Score → take top 5 per genre (guarantee) → fill to exactly 99 by global scor
 (keeps previous chart) if fewer than 99 fresh tracks survive.
 
 ### Display scoring (index.html)
-Same formula recomputed live over SEED + live rows; sorted by `adj` (score + hat-tip boost / thumbs-down
-penalty, stored in localStorage under `algarhythm_votes`). TIP_BOOST=+6, DOWN_PENALTY=−8.
+Same formula recomputed live over SEED + live rows; sorted by `adj` = score + local vote + global vote:
+- **local vote**: hat-tip / thumbs-down, stored per browser in localStorage (`algarhythm_votes`).
+  `TIP_BOOST=+6`, `DOWN_PENALTY=−8`.
+- **global vote**: `tips` / `shoes` baked into the seed from the GitHub Issues ballot (below).
+  `VOTE_BOOST=1.5 × √count`, capped at `VOTE_CAP=8` per side.
+
+### One-click votes: Cloudflare Worker + KV (`worker/`)
+GitHub Pages has no backend, so votes that count for everyone live in a small Cloudflare Worker
+(`worker/vote-worker.js`, KV namespace bound as `VOTES`; free tier).
+- `POST /vote {key, kind: "tip"|"shoe", on}` → adds/removes the vote, returns `{t, s}`; `GET /votes` → all counts.
+- `key` = `(title + '|' + artist).toLowerCase()` — same function in index.html (`voteKey`) and refresh.py (`vote_key`).
+- One vote per visitor IP per track (`u:<ip>:<key>` in KV): a repeat tip is ignored, tip ↔ shoe moves the vote,
+  `on:false` undoes it.
+- index.html: set `VOTE_API` to the worker URL (blank = local only). `tipHat()` / `downVote()` save to
+  localStorage for instant UI, then POST; `loadVotes()` pulls `/votes` on load so counts are live; rows show
+  `N tips` / `N shoes` tags.
+- refresh.py: `fetch_vote_counts()` reads `/votes` when the repo variable `VOTE_WORKER_URL` is set and bakes
+  `tips` / `shoes` into tracks.json + SEED (fallback, and keeps the order stable if the worker is unreachable).
+- Votes affect display order (`adj`) only, not the daily top-99 selection. KV is eventually consistent
+  (~60 s); two simultaneous votes on the same track can lose one.
 
 ## Features / behaviour notes
 - **Playback chain** (`playTrack` on click): `stream_url` (Audius live rows) → `sc_url` (SoundCloud widget,
