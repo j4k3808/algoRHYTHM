@@ -449,18 +449,31 @@ SC_BENIGN = {'original', 'mix', 'extended', 'radio', 'edit', 'explicit', 'clean'
 SC_REJECT = {'remix', 'bootleg', 'mashup', 'edit', 'flip', 'cover', 'vip', 'sped', 'slowed', 'nightcore', 'reverb',
              'unreleased', 'teaser', 'snippet', 'preview', 'instrumental', 'karaoke', 'rework', 'refix', 'remake'}
 _sc_cid = {'v': None, 't': 0.0}
-_sc_tok = {'v': None, 'exp': 0.0}
+_sc_tok = {'v': None, 'r': None, 'exp': 0.0}
 
 def sc_oauth_token(force=False):
+    # OAuth 2.1 per the SoundCloud API guide: client_credentials via HTTP Basic only; access tokens last ~1h;
+    # refresh tokens are single-use; client_credentials exchanges are rate-limited (50/12h per app, 30/h per IP),
+    # so renew with the refresh_token grant first and cache the result.
     cid = os.environ.get('SOUNDCLOUD_CLIENT_ID'); csec = os.environ.get('SOUNDCLOUD_CLIENT_SECRET')
     if not (cid and csec): return None
     if not force and _sc_tok['v'] and time.time() < _sc_tok['exp'] - 120: return _sc_tok['v']
     import base64
-    basic = base64.b64encode((cid + ':' + csec).encode()).decode()
-    req = urllib.request.Request('https://secure.soundcloud.com/oauth/token', data=b'grant_type=client_credentials',
-        headers={'Content-Type': 'application/x-www-form-urlencoded', 'Authorization': 'Basic ' + basic, 'Accept': 'application/json'})
-    j = json.load(urllib.request.urlopen(req, timeout=25))
-    _sc_tok['v'] = j['access_token']; _sc_tok['exp'] = time.time() + j.get('expires_in', 3600)
+    def exchange(form, basic):
+        h = {'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json; charset=utf-8'}
+        if basic: h['Authorization'] = 'Basic ' + base64.b64encode((cid + ':' + csec).encode()).decode()
+        req = urllib.request.Request('https://secure.soundcloud.com/oauth/token', data=form.encode(), headers=h)
+        return json.load(urllib.request.urlopen(req, timeout=25))
+    j = None
+    if _sc_tok.get('r'):
+        try:
+            j = exchange(urllib.parse.urlencode({'grant_type': 'refresh_token', 'client_id': cid, 'client_secret': csec, 'refresh_token': _sc_tok['r']}), basic=False)
+        except Exception:
+            j = None          # single-use refresh token already spent -> fall back to one client_credentials exchange
+    if not j:
+        j = exchange('grant_type=client_credentials', basic=True)
+    _sc_tok['v'] = j['access_token']; _sc_tok['r'] = j.get('refresh_token') or _sc_tok.get('r')
+    _sc_tok['exp'] = time.time() + j.get('expires_in', 3600)
     return _sc_tok['v']
 
 def sc_client_id(force=False):
@@ -485,18 +498,21 @@ def sc_search(q, limit=10):
             if e.code in (401, 403) and attempt == 0: continue   # expired client_id -> re-scrape once
             break
         except Exception: break
-    for attempt in range(2):                       # 2) official API: OAuth client-credentials -> api.soundcloud.com v1 (weaker search index)
+    force_tok = False
+    for attempt in range(4):                       # 2) official API (OAuth) per the OpenAPI spec: /tracks?q= with access=playable + linked_partitioning, 429 backoff
         tok = None
-        try: tok = sc_oauth_token(force=attempt > 0)
+        try: tok = sc_oauth_token(force=force_tok)
         except Exception: tok = None
         if not tok: break
-        url = 'https://api.soundcloud.com/tracks?q=' + urllib.parse.quote_plus(q) + '&limit=%d' % limit
+        url = ('https://api.soundcloud.com/tracks?q=' + urllib.parse.quote_plus(q)
+               + '&access=playable&limit=%d&linked_partitioning=true' % limit)
         try:
-            req = urllib.request.Request(url, headers={'Authorization': 'OAuth ' + tok, 'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0'})
+            req = urllib.request.Request(url, headers={'Authorization': 'OAuth ' + tok, 'Accept': 'application/json; charset=utf-8', 'User-Agent': 'Mozilla/5.0'})
             d = json.load(urllib.request.urlopen(req, timeout=25))
-            return d if isinstance(d, list) else d.get('collection', [])
+            return d.get('collection', []) if isinstance(d, dict) else d
         except urllib.error.HTTPError as e:
-            if e.code == 401 and attempt == 0: continue     # token expired -> fetch a new one
+            if e.code == 401 and attempt == 0: force_tok = True; continue        # token rejected -> renew once
+            if e.code == 429 and attempt < 3: time.sleep(2 ** attempt); continue  # rate limited -> exponential backoff
             break
         except Exception: break
     return []
@@ -513,6 +529,7 @@ def sc_match_score(seed_title, seed_artist, seed_dur, cand, seed_date=None):
     """None = reject, higher = better. Gates: streamable, full length, same title + version, same artist."""
     if not cand.get('streamable'): return None
     if (cand.get('embeddable_by') or 'all') == 'none': return None
+    if cand.get('access') not in (None, 'playable'): return None   # spec: playable | preview | blocked
     dur = (cand.get('duration') or 0) / 1000.0          # playable length (SNIP tracks report 30s here)
     if dur < 60: return None
     tn = cand.get('title') or ''
@@ -563,6 +580,22 @@ def find_soundcloud_track(title, artist, duration=None, release_date=None):
     x = best[1]
     return {'url': (x.get('permalink_url') or '').split('?')[0], 'dur': int(x.get('duration') or 0), 'id': x.get('id'),
             'score': round(best[0], 2), 'title': x.get('title'), 'user': (x.get('user') or {}).get('username')}
+
+# ---------- 8. Vote counts from the Cloudflare Worker ----------
+# The page posts one-click hat tips / shoes to worker/vote-worker.js (KV), which also serves
+# GET /votes -> { "<title>|<artist>": {t, s} }. Set the repo variable VOTE_WORKER_URL to bake them into
+# the seed; the page also fetches them live, so this is a fallback / keeps order stable offline.
+def vote_key(title, artist): return (title + '|' + artist).lower()
+
+def fetch_vote_counts():
+    url = (os.environ.get('VOTE_WORKER_URL') or '').rstrip('/')
+    if not url: return {}
+    try:
+        req = urllib.request.Request(url + '/votes', headers={'User-Agent': 'algarhythm', 'Accept': 'application/json'})
+        data = json.load(urllib.request.urlopen(req, timeout=25))
+    except Exception:
+        return {}
+    return {str(k).lower(): {'tips': int((v or {}).get('t', 0)), 'shoes': int((v or {}).get('s', 0))} for k, v in (data or {}).items()}
 
 def main():
     pool = harvest_deezer() + harvest_itunes()
@@ -645,6 +678,13 @@ def main():
             if m and m.get('url'): t['sc_url'] = m['url']; t['sc_dur'] = m['dur']
         except Exception: pass
         time.sleep(0.25)
+    votes = fetch_vote_counts()
+    for t in out:
+        v = votes.get(vote_key(t['title'], t['artist']))
+        if v:
+            if v['tips']: t['tips'] = v['tips']
+            if v['shoes']: t['shoes'] = v['shoes']
+    print(f'worker votes: {sum(1 for t in out if t.get("tips"))} tipped, {sum(1 for t in out if t.get("shoes"))} shoed', flush=True)
     json.dump(out, open(f'{ROOT}/tracks.json', 'w'), indent=1)
     h = open(f'{ROOT}/index.html', encoding='utf-8').read()
     m = re.search(r'const SEED=(\[.*?\]);', h, re.S)
