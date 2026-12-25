@@ -1,7 +1,8 @@
 # THE ALGARHYTHM — Set & Forget Daily Refresh
 
 The chart rebuilds itself every day at **06:00 UTC** and republishes automatically.
-No API keys, no server, no babysitting. You only need to do the one-time setup below.
+No server, no babysitting. The two optional key pairs below just make the chart better — you only need
+to do the one-time setup once.
 
 ## One-time setup (about 10 minutes)
 
@@ -30,13 +31,22 @@ big score boost — but they need a free developer app:
 4. That's it — the daily workflow picks them up automatically. Without them, the chart still builds
    normally (just no playlist boost).
 
-### 4. That's it
+### 4. (Optional, 5 minutes) SoundCloud full-track playback
+Playback uses SoundCloud's Widget API, which needs no key in the browser. But the daily build needs to
+*search* SoundCloud to find each track's permalink:
+1. Go to **soundcloud.com/you/apps** → **Register a new application** → copy the **Client ID** and **Client Secret**.
+2. In your repo: **Settings → Secrets and variables → Actions** → add `SOUNDCLOUD_CLIENT_ID` and
+   `SOUNDCLOUD_CLIENT_SECRET`.
+3. Without them the build falls back to SoundCloud's public web client id (works today, can expire);
+   with them it uses the official OAuth API. Never commit these values — they live in GitHub Secrets only.
+
+### 5. That's it
 The workflow in `.github/workflows/daily-refresh.yml` runs every day:
 
-1. Harvests fresh releases from **Deezer** (all 15 genres) and **iTunes**.
+1. Harvests fresh releases from **Deezer** and **iTunes**.
 2. Drops re-releases (checks for an earlier release of the same title + artist).
-3. Scores with the house/techno handicap and picks exactly **99** tracks, all under **99 days** old.
-4. Resolves YouTube video IDs for any new tracks.
+3. Scores and picks exactly **99** tracks, all under **99 days** old.
+4. Resolves YouTube video IDs, SoundCloud permalinks (`sc_url`) and iTunes preview URLs for new tracks.
 5. Commits the updated `index.html` + `tracks.json` — Pages republishes automatically.
 
 You can also trigger it manually any time: repo → **Actions → Daily chart refresh → Run workflow**.

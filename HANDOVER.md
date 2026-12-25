@@ -56,7 +56,27 @@ with a top hat that emits galaxy bursts.
 ### Live in-browser fetchers (site-side, on load)
 `fetchAudius()` and `fetchDeezer()` in index.html pull fresh trending/search results, gate them by the
 99-day rule + genre + blocklist, and merge into the list (display hard-capped at 99). They fail silently
-if offline — the baked SEED always renders.
+if offline — the baked SEED always renders. Deezer calls go through `deezerJSONP()` (a `<script>` tag):
+**api.deezer.com sends no `Access-Control-Allow-Origin`, so browser `fetch()` is blocked** — JSONP
+(`?output=jsonp&callback=…`) is the only way in from the page. `fetchDeezer()` is sequential with 150 ms
+gaps to stay under Deezer's ~50 requests / 5 s per-IP limit.
+
+### Playback: SoundCloud widget (full tracks) + preview chain
+- **SoundCloud (full tracks)**: seed entries may carry `sc_url` + `sc_dur` (ms), resolved at build time by
+  `find_soundcloud_track()` in refresh.py (search `title + artist`; strict matcher: same base title, same
+  version tag, artist evidence in uploader / `Artist - ` prefix / version tag, duration within 6% of the
+  Deezer duration, else exact title + duration + upload within 120 days of release). The page plays it via
+  the official **Widget API** (`w.soundcloud.com/player/api.js`, hidden `#sc` iframe) — keyless. Widget
+  events drive the custom player bar. A cross-origin iframe can't feed an AnalyserNode, so the cymatics /
+  nebula use a simulated spectrum (`simBins()`) while SoundCloud is playing.
+- **SoundCloud search credentials**: `SOUNDCLOUD_CLIENT_ID` + `SOUNDCLOUD_CLIENT_SECRET` (GitHub secrets) →
+  OAuth client-credentials token → `api.soundcloud.com` v1. Gotchas: API-app client ids get 403 on api-v2,
+  and v1 `/tracks?q=` relevance is poor — so `sc_search()` tries api-v2 with the public web client_id first
+  (scraped from soundcloud.com, re-scraped on 401/403) and falls back to the OAuth v1 path.
+- **iTunes previews**: `itunes_preview` (audio-ssl.itunes.apple.com) — unsigned, no expiry, CORS `*`.
+  Baked by `find_itunes_preview()` (strict matcher, same style of gates). Used when there is no `sc_url`.
+- **Deezer previews** are signed (`?hdnea=`) and die after ~15 min (measured: exp = now + 14.9 min);
+  unsigned → 403. Never trust baked Deezer URLs — they're refreshed on click via JSONP.
 
 ## The algorithm
 
@@ -100,12 +120,12 @@ Same formula recomputed live over SEED + live rows; sorted by `adj` (score + hat
 penalty, stored in localStorage under `algarhythm_votes`). TIP_BOOST=+6, DOWN_PENALTY=−8.
 
 ## Features / behaviour notes
-- **Previews**: Deezer preview URLs are signed (`?hdnea=`) and expire within days — never trust baked URLs.
-  On play, the site fetches a fresh preview by `deezerId` from the Deezer API first, then falls back to the
-  baked URL, then iTunes → Deezer search → Audius stream. `startAudio()` retries once without CORS if the
-  load fails (guarded by `activePlayUrl` so stale errors can't hijack a new track), and any final failure
-  routes into `searchFallbacks()` instead of throwing. (A past bug: `searchFallbacks` referenced an
-  undefined `id` — fixed; it now uses `t.id`.)
+- **Playback chain** (`playTrack` on click): `stream_url` (Audius live rows) → `sc_url` (SoundCloud widget,
+  full track) → `itunes_preview` (30s, never expires) → `deezerFresh()` (JSONP `track/<deezerId>` → fresh
+  signed preview, else baked `preview_url`) → `searchFallbacks()` (Deezer JSONP search → Audius search) →
+  toast. `startAudio()` retries once without CORS if the load fails (guarded by `activePlayUrl` so stale
+  errors can't hijack a new track). `unlockAudio()` calls `play()` synchronously on first click for iOS
+  Safari's gesture rule. (A past bug: `searchFallbacks` referenced an undefined `id` — fixed.)
 - **YouTube**: seed tracks carry resolved `ytId`s (resolved server-side by scraping `ytInitialData`
   from youtube.com/results — the page sends no CORS headers, so in-browser lookup only works as a
   fallback for live rows). Player uses `youtube-nocookie` embeds.
@@ -113,13 +133,15 @@ penalty, stored in localStorage under `algarhythm_votes`). TIP_BOOST=+6, DOWN_PE
   track + knob, elapsed/total times; native `<audio>` is hidden. Audio routes through an AnalyserNode;
   if CORS blocks analysis, playback retries without CORS and visuals use a simulated energy pulse.
 - **Cymatics visualiser**: 54px canvas next to the play button, only while the player is open. Draws a
-  **bowtie** — two triangles apex-to-apex at the centre — slowly spinning on the Y axis (horizontal
-  squeeze illusion). Idle = perfect static bowtie. When audio plays, each edge segment deforms outward
-  by its frequency bin (top triangle: bass/mids, bottom: mids/highs) and the centre node pulses with bass.
+  **horizontal bowtie** — left + right triangles, apexes meeting at the centre — slowly spinning on the Y axis
+  (horizontal squeeze). Around it: a 28-tick spectrum ring, four orbiting sparks, a pulsing centre core and a
+  soft halo. When audio plays, each edge segment deforms outward (bass near the centre, highs toward the outer
+  edges, plus per-bin jitter) and the ring ticks rise with the spectrum. Idle = gentle breathing.
 - **Nebula**: fixed full-screen canvas. Permanent dark purple/grey haze blobs (#3d2380 / #241647 /
-  #55339c + slate grey #7d8296) + twinkling white stars (white only for stars). Every 6–11s the hat emits
-  a burst of purple/grey wisps + white star sparks that drift and fade into the haze; bursts grow with
-  audio energy. Particles live 25–40s so the scene stays filled.
+  #55339c + slate grey #7d8296) + twinkling white stars (white only for stars). A **liquid galaxy** pours
+  from the hat: a steady stream of wisps (rate scales with audio energy, capped ~540 alive) plus a surge
+  every 3–7s with white star sparks. Each wisp swirls tangentially around the hat, wobbles on a flow field
+  and grows/fades over 18–40s, so the cloud spreads across the whole page. A glowing core sits at the brim.
 - **Hat**: gradient-filled SVG, glowing drop-shadow, gentle float, random 3D `rotateY` spin every 9–18s.
 - Title renders as `the algaRHYTHM` (lowercase "the", mixed-case wordmark — h1 has no text-transform).
 - `prefers-reduced-motion`: nebula draws one static frame, no spin.
@@ -128,12 +150,15 @@ penalty, stored in localStorage under `algarhythm_votes`). TIP_BOOST=+6, DOWN_PE
 See `SETUP.md`. Short version: create a public GitHub repo, upload `index.html`, `tracks.json`,
 `scripts/`, `.github/`; Settings → Pages → Deploy from branch `main` / root. The workflow runs daily
 at 06:00 UTC and pushes updates automatically. Squarespace strips `<script>` from code blocks — host on
-GitHub Pages and link/embed it instead.
+GitHub Pages and link/embed it instead. Secrets (repo → Settings → Secrets and variables → Actions):
+`SPOTIFY_CLIENT_ID`/`SPOTIFY_CLIENT_SECRET` (optional playlist boost) and
+`SOUNDCLOUD_CLIENT_ID`/`SOUNDCLOUD_CLIENT_SECRET` (SoundCloud permalink search). Never commit them.
 
 ## Troubleshooting
 | Symptom | Likely cause / fix |
 |---|---|
-| Previews dead / NotSupportedError | Root cause: Deezer preview URLs are signed and expire. Player re-fetches fresh by `deezerId` on every play, then falls back iTunes → Deezer search → Audius. If still failing in a browser, check that the daily workflow ran (it re-bakes fresh URLs) and clear cache. |
+| Previews dead / NotSupportedError | Root cause used to be: Deezer preview URLs are signed and die after ~15 min, and `api.deezer.com` sends no `Access-Control-Allow-Origin`, so the old `fetch()` re-fetch always failed. Now: SoundCloud widget → iTunes preview → Deezer JSONP (`deezerJSONP`) → Audius. If it still fails, check the browser console for JSONP/script errors and whether the daily workflow ran. |
+| Track plays the wrong song | A SoundCloud match false-positive: delete its `sc_url`/`sc_dur` in `tracks.json` (and the SEED) or tighten `sc_match_score()` in refresh.py. iTunes/Deezer previews will be used instead. |
 | Daily run fails in Actions | Check the log. iTunes 429s are handled with backoff. If <99 fresh tracks survive, the script aborts and keeps the old chart — expected on quiet days. |
 | Chart looks house-heavy again | Check `HOUSE_GENRES` handicap is still applied to heat + chart in both refresh.py and index.html. |
 | 1001 charts return 403 | Rate-limited IP. The script retries 3× with 10s gaps and skips that source if it fails — the rest of the pipeline still runs. |

@@ -3,7 +3,7 @@
 Harvests fresh releases (Deezer + iTunes), drops re-releases, scores,
 resolves YouTube IDs and re-embeds the Top 99 into index.html.
 Run by .github/workflows/daily-refresh.yml every day. Stdlib only."""
-import urllib.request, urllib.error, json, re, datetime, time, sys, math
+import urllib.request, urllib.error, json, re, datetime, time, sys, math, unicodedata, os
 from collections import defaultdict, Counter
 
 WINDOW = 99
@@ -78,7 +78,8 @@ def harvest_deezer():
                     seen.add(key)
                     out.append({'title': t['title'], 'artist': artist, 'genre': genre,
                                 'releaseDate': al['release_date'][:10], 'album': al['title'],
-                                'deezerId': t['id'], 'preview': t.get('preview'), 'rank': t.get('rank') or 0})
+                                'deezerId': t['id'], 'preview': t.get('preview'), 'rank': t.get('rank') or 0,
+                                'duration': t.get('duration')})
         except Exception as e:
             print('deezer skip', artist, type(e).__name__, flush=True)
         time.sleep(0.15)
@@ -359,6 +360,210 @@ def first_video(q):
             if v and v.get('videoId'): return v['videoId']
     return None
 
+# ---------- 6. iTunes previews (unsigned, never expire, CORS-friendly) ----------
+# Deezer preview URLs are signed and die after ~15 min, and api.deezer.com sends no
+# Access-Control-Allow-Origin, so the page cannot re-fetch them in a browser. iTunes
+# preview URLs (audio-ssl.itunes.apple.com) are unsigned, send ACAO * and live for
+# years, so we bake one per track wherever a strict title+artist match exists.
+ITUNES_BENIGN = {'radio', 'edit', 'explicit', 'clean', 'single', 'album', 'version', 'original',
+                 'mix', 'remastered', 'remaster', 'deluxe', 'bonus', 'extended'}
+ITUNES_BAD = ('karaoke', 'tribute', 'made famous', 'in the style of', 'lullaby', '8-bit', '8 bit', 'cover version')
+
+def _norm(s):
+    s = unicodedata.normalize('NFKD', s or '').encode('ascii', 'ignore').decode().lower()
+    return ' '.join(re.sub(r'[^a-z0-9 ]', ' ', s).split())
+
+def _title_parts(title):
+    """'Money, Cash, Hoes (Radio Edit)' -> ('money cash hoes', {'radio','edit'})"""
+    t = (title or '').lower()
+    suffix = set()
+    for m in re.finditer(r'[\(\[]([^\)\]]*)[\)\]]', t):
+        inner = m.group(1).strip()
+        if re.match(r'^(feat\.?|ft\.?|featuring|with)\b', inner): continue  # featured-artist tags are not a version
+        suffix |= set(_norm(inner).split())
+    base = re.sub(r'[\(\[]([^\)\]]*)[\)\]]', ' ', t)
+    base = re.sub(r'\b(feat\.?|ft\.?|featuring)\b.*$', ' ', base)
+    return _norm(base), suffix
+
+def _artist_tokens(s):
+    s = re.sub(r'\b(feat\.?|ft\.?|featuring|with)\b.*$', ' ', (s or '').lower())
+    return set(_norm(s).split()) - {'the', 'and'}
+
+def itunes_match_score(seed_title, seed_artist, seed_date, cand):
+    """None = reject, higher = better. Hard gates: same base title, same artist, same version tag."""
+    tn = cand.get('trackName') or ''
+    if any(w in tn.lower() for w in ITUNES_BAD): return None
+    sb, ss = _title_parts(seed_title)
+    xb, xs = _title_parts(tn)
+    if not sb or xb != sb: return None
+    sa, xa = _artist_tokens(seed_artist), _artist_tokens(cand.get('artistName') or '')
+    if not sa or not xa or not (sa <= xa or xa <= sa): return None
+    if ss - ITUNES_BENIGN:            # seed names a specific version (remix, VIP, edit...)
+        if not ss <= xs: return None
+        if xs - ss - ITUNES_BENIGN: return None
+    elif xs - ITUNES_BENIGN:          # seed is the plain version; don't match a remix/instrumental
+        return None
+    score = 0
+    if xs == ss: score += 3
+    if sa == xa: score += 1
+    try:
+        dd = abs((datetime.date.fromisoformat((cand.get('releaseDate') or '')[:10]) - seed_date).days)
+        score += 4 if dd <= 99 else (1 if dd <= 400 else -2)
+    except Exception:
+        pass
+    if base_title(cand.get('collectionName') or '') == base_title(seed_title): score += 1
+    return score
+
+def find_itunes_preview(title, artist, release_date):
+    try: sd = datetime.date.fromisoformat(release_date)
+    except Exception: sd = TODAY
+    url = 'https://itunes.apple.com/search?term=' + urllib.parse.quote_plus(title + ' ' + artist) + '&entity=song&limit=25&country=US'
+    d = None
+    for attempt in range(4):
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json'})
+            d = json.load(urllib.request.urlopen(req, timeout=20)); break
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 429) and attempt < 3:      # iTunes rate limit: 403 and 429 both mean 'slow down'
+                time.sleep(20 * (attempt + 1)); continue
+            return None
+        except Exception:
+            if attempt < 3: time.sleep(5); continue
+            return None
+    if not d: return None
+    best = None
+    for x in d.get('results', []):
+        if not x.get('previewUrl'): continue
+        sc = itunes_match_score(title, artist, sd, x)
+        if sc is None: continue
+        if best is None or sc > best[0]: best = (sc, x['previewUrl'])
+    return best[1] if best else None
+
+# ---------- 7. SoundCloud permalinks (full-track playback via the SC widget) ----------
+# The page plays full tracks through SoundCloud's official Widget API (keyless, browser-side).
+# Finding the permalink happens here at build time. Two ways in:
+#   a) SOUNDCLOUD_CLIENT_ID + SOUNDCLOUD_CLIENT_SECRET (GitHub secrets) -> OAuth client-credentials
+#      token -> api.soundcloud.com v1  (what new SoundCloud API apps use)
+#   b) otherwise: the expiring public web client_id scraped from soundcloud.com -> api-v2 search
+SC_BENIGN = {'original', 'mix', 'extended', 'radio', 'edit', 'explicit', 'clean', 'remastered', 'remaster', 'album', 'single'}
+SC_REJECT = {'remix', 'bootleg', 'mashup', 'edit', 'flip', 'cover', 'vip', 'sped', 'slowed', 'nightcore', 'reverb',
+             'unreleased', 'teaser', 'snippet', 'preview', 'instrumental', 'karaoke', 'rework', 'refix', 'remake'}
+_sc_cid = {'v': None, 't': 0.0}
+_sc_tok = {'v': None, 'exp': 0.0}
+
+def sc_oauth_token(force=False):
+    cid = os.environ.get('SOUNDCLOUD_CLIENT_ID'); csec = os.environ.get('SOUNDCLOUD_CLIENT_SECRET')
+    if not (cid and csec): return None
+    if not force and _sc_tok['v'] and time.time() < _sc_tok['exp'] - 120: return _sc_tok['v']
+    import base64
+    basic = base64.b64encode((cid + ':' + csec).encode()).decode()
+    req = urllib.request.Request('https://secure.soundcloud.com/oauth/token', data=b'grant_type=client_credentials',
+        headers={'Content-Type': 'application/x-www-form-urlencoded', 'Authorization': 'Basic ' + basic, 'Accept': 'application/json'})
+    j = json.load(urllib.request.urlopen(req, timeout=25))
+    _sc_tok['v'] = j['access_token']; _sc_tok['exp'] = time.time() + j.get('expires_in', 3600)
+    return _sc_tok['v']
+
+def sc_client_id(force=False):
+    # NB: the public web client_id (scraped from soundcloud.com), NOT SOUNDCLOUD_CLIENT_ID - API-app client ids
+    # get a 403 from api-v2. The env credentials are only used for the OAuth v1 path below.
+    if not force and _sc_cid['v'] and time.time() - _sc_cid['t'] < 1800: return _sc_cid['v']
+    req = urllib.request.Request('https://soundcloud.com/search?q=music', headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126 Safari/537.36'})
+    h = urllib.request.urlopen(req, timeout=25).read().decode('utf-8', 'ignore')
+    m = re.search(r'"hydratable"\s*:\s*"apiClient"\s*,\s*"data"\s*:\s*\{[^{}]*"id"\s*:\s*"([A-Za-z0-9]{16,64})"', h)
+    if not m: raise RuntimeError('no soundcloud client_id in page')
+    _sc_cid['v'] = m.group(1); _sc_cid['t'] = time.time()
+    return _sc_cid['v']
+
+def sc_search(q, limit=10):
+    for attempt in range(2):                       # 1) api-v2 with the public web client_id: best relevance (what soundcloud.com itself uses)
+        try:
+            cid = sc_client_id(force=attempt > 0)
+            url = 'https://api-v2.soundcloud.com/search/tracks?q=' + urllib.parse.quote_plus(q) + '&client_id=' + cid + '&limit=%d&app_locale=en' % limit
+            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json'})
+            return json.load(urllib.request.urlopen(req, timeout=25)).get('collection', [])
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403) and attempt == 0: continue   # expired client_id -> re-scrape once
+            break
+        except Exception: break
+    for attempt in range(2):                       # 2) official API: OAuth client-credentials -> api.soundcloud.com v1 (weaker search index)
+        tok = None
+        try: tok = sc_oauth_token(force=attempt > 0)
+        except Exception: tok = None
+        if not tok: break
+        url = 'https://api.soundcloud.com/tracks?q=' + urllib.parse.quote_plus(q) + '&limit=%d' % limit
+        try:
+            req = urllib.request.Request(url, headers={'Authorization': 'OAuth ' + tok, 'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0'})
+            d = json.load(urllib.request.urlopen(req, timeout=25))
+            return d if isinstance(d, list) else d.get('collection', [])
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and attempt == 0: continue     # token expired -> fetch a new one
+            break
+        except Exception: break
+    return []
+
+def _sc_date(s):
+    s = (s or '').strip()
+    if not s: return None
+    try: return datetime.date.fromisoformat(s[:10])           # 2026-12-04T...
+    except Exception: pass
+    try: return datetime.datetime.strptime(s[:10], '%Y/%m/%d').date()   # 2026/12/04 15:00:33 +0000 (v1 API)
+    except Exception: return None
+
+def sc_match_score(seed_title, seed_artist, seed_dur, cand, seed_date=None):
+    """None = reject, higher = better. Gates: streamable, full length, same title + version, same artist."""
+    if not cand.get('streamable'): return None
+    if (cand.get('embeddable_by') or 'all') == 'none': return None
+    dur = (cand.get('duration') or 0) / 1000.0          # playable length (SNIP tracks report 30s here)
+    if dur < 60: return None
+    tn = cand.get('title') or ''
+    sb, ss = _title_parts(seed_title)
+    xb, xs = _title_parts(tn)
+    sb_t, xb_t = sb.split(), xb.split()
+    if not sb_t or not xb_t: return None
+    exact = (xb == sb)
+    if not exact and xb_t[-len(sb_t):] != sb_t: return None   # 'Artist - Title' prefix allowed, nothing else
+    ctoks = set(_norm(tn).split())
+    if (ctoks & SC_REJECT) - set(_norm(seed_title).split()): return None
+    if ss - SC_BENIGN:
+        if not ss <= xs or (xs - ss - SC_BENIGN): return None
+    elif xs - SC_BENIGN: return None
+    dur_ok = bool(seed_dur) and abs(dur - seed_dur) <= max(6, seed_dur * 0.06)
+    # artist evidence: uploader name, the 'Artist - ' prefix, or the version tag (e.g. '(Brennan Heart Remix)')
+    # -- plain title words do NOT count (else 'Sophie' by anyone matches SOPHIE)
+    user = set(_norm(((cand.get('user') or {}).get('username')) or '').split())
+    prefix = set(_norm(re.split(r'\s+[-–—]\s+', tn, 1)[0]).split()) if re.search(r'\s+[-–—]\s+', tn) else set()
+    artist = _artist_tokens(seed_artist)
+    artist_ok = bool(artist) and artist <= (user | prefix | xs)
+    if not artist_ok:
+        # no artist evidence: only accept an exact title with matching length uploaded around the release date
+        cd = _sc_date(cand.get('release_date')) or _sc_date(cand.get('display_date')) or _sc_date(cand.get('release')) or _sc_date(cand.get('created_at'))
+        date_ok = bool(seed_date and cd) and abs((cd - seed_date).days) <= 120
+        if not (exact and dur_ok and date_ok): return None
+    # a length mismatch is fine for extended mixes, otherwise it is usually a different recording
+    if seed_dur and not dur_ok and 'extended' not in xs: return None
+    score = 0
+    if exact: score += 3
+    if artist_ok: score += 3
+    if artist <= user: score += 2
+    if dur_ok: score += 3
+    if (cand.get('user') or {}).get('verified'): score += 1
+    score += min(4, math.log10((cand.get('playback_count') or 0) + 1))
+    return score
+
+def find_soundcloud_track(title, artist, duration=None, release_date=None):
+    try: res = sc_search(title + ' ' + artist, limit=10)
+    except Exception: return None
+    sd = _sc_date(release_date)
+    best = None
+    for x in res:
+        sc = sc_match_score(title, artist, duration, x, sd)
+        if sc is None: continue
+        if best is None or sc > best[0]: best = (sc, x)
+    if not best: return None
+    x = best[1]
+    return {'url': (x.get('permalink_url') or '').split('?')[0], 'dur': int(x.get('duration') or 0), 'id': x.get('id'),
+            'score': round(best[0], 2), 'title': x.get('title'), 'user': (x.get('user') or {}).get('username')}
+
 def main():
     pool = harvest_deezer() + harvest_itunes()
     charts = fetch_1001_charts()
@@ -397,9 +602,13 @@ def main():
         print('ABORT: fewer than 99 fresh tracks - keeping previous chart', file=sys.stderr); sys.exit(1)
     selected = score_and_select(fresh, n=99)
     old_yt = {}
+    old_itunes = {}
+    old_sc = {}
     try:
         for x in json.load(open(f'{ROOT}/tracks.json')):
             if x.get('ytId'): old_yt[(base_title(x['title']), x['artist'].lower())] = x['ytId']
+            if x.get('itunes_preview'): old_itunes[(base_title(x['title']), x['artist'].lower())] = x['itunes_preview']
+            if x.get('sc_url'): old_sc[(base_title(x['title']), x['artist'].lower())] = (x['sc_url'], x.get('sc_dur') or 0)
     except Exception: pass
     out = []
     for i, x in enumerate(selected, 1):
@@ -408,6 +617,8 @@ def main():
                  'preview_url': x.get('preview') or '', 'deezerRank': x.get('rank') or 0, 'hype': round(x.get('hype', 20)), 'chart': round(x.get('chartScore', 15)), 'playlist': round(x.get('playlist', 15))}
         yt = old_yt.get((base_title(x['title']), x['artist'].lower()))
         if yt: entry['ytId'] = yt
+        if (x.get('preview') or '').startswith('https://audio-ssl.itunes.apple.com/'):
+            entry['itunes_preview'] = x['preview']   # straight from the iTunes harvest, no extra lookup
         out.append(entry)
     for t in out:
         if t.get('ytId'): continue
@@ -416,12 +627,30 @@ def main():
             if vid: t['ytId'] = vid
         except Exception: pass
         time.sleep(0.4)
+    for t in out:
+        if t.get('itunes_preview'): continue
+        prev = old_itunes.get((base_title(t['title']), t['artist'].lower()))
+        if prev: t['itunes_preview'] = prev; continue
+        try:
+            u = find_itunes_preview(t['title'], t['artist'], t['releaseDate'])
+            if u: t['itunes_preview'] = u
+        except Exception: pass
+        time.sleep(1.2)   # iTunes rate-limits hard above ~1 request/sec
+    for t, x in zip(out, selected):
+        if t.get('sc_url'): continue
+        prev = old_sc.get((base_title(t['title']), t['artist'].lower()))
+        if prev: t['sc_url'], t['sc_dur'] = prev; continue
+        try:
+            m = find_soundcloud_track(t['title'], t['artist'], x.get('duration'), t['releaseDate'])
+            if m and m.get('url'): t['sc_url'] = m['url']; t['sc_dur'] = m['dur']
+        except Exception: pass
+        time.sleep(0.25)
     json.dump(out, open(f'{ROOT}/tracks.json', 'w'), indent=1)
     h = open(f'{ROOT}/index.html', encoding='utf-8').read()
     m = re.search(r'const SEED=(\[.*?\]);', h, re.S)
     if not m: print('ABORT: SEED not found in index.html', file=sys.stderr); sys.exit(1)
     open(f'{ROOT}/index.html', 'w', encoding='utf-8').write(h[:m.start(1)] + json.dumps(out) + h[m.end(1):])
-    print(f'DONE: {len(out)} tracks, cutoff {CUTOFF}, with ytId: {sum(1 for x in out if x.get("ytId"))}')
+    print(f'DONE: {len(out)} tracks, cutoff {CUTOFF}, with ytId: {sum(1 for x in out if x.get("ytId"))}, with itunes_preview: {sum(1 for x in out if x.get("itunes_preview"))}, with sc_url: {sum(1 for x in out if x.get("sc_url"))}')
 
 if __name__ == '__main__':
     main()
