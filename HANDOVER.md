@@ -70,9 +70,16 @@ gaps to stay under Deezer's ~50 requests / 5 s per-IP limit.
   events drive the custom player bar. A cross-origin iframe can't feed an AnalyserNode, so the cymatics /
   nebula use a simulated spectrum (`simBins()`) while SoundCloud is playing.
 - **SoundCloud search credentials**: `SOUNDCLOUD_CLIENT_ID` + `SOUNDCLOUD_CLIENT_SECRET` (GitHub secrets) →
-  OAuth client-credentials token → `api.soundcloud.com` v1. Gotchas: API-app client ids get 403 on api-v2,
-  and v1 `/tracks?q=` relevance is poor — so `sc_search()` tries api-v2 with the public web client_id first
-  (scraped from soundcloud.com, re-scraped on 401/403) and falls back to the OAuth v1 path.
+  OAuth 2.1 per the API guide: token endpoint `secure.soundcloud.com/oauth/token`, client_credentials with
+  HTTP Basic only (rate-limited 50/12h per app, 30/h per IP), access tokens ~1h, refresh tokens single-use —
+  `sc_oauth_token()` caches the token and renews via the `refresh_token` grant first (one client_credentials
+  exchange only if that fails). API calls send `Authorization: OAuth <token>` to `api.soundcloud.com`.
+  v1 search: `GET /tracks?q=…&access=playable&limit=N&linked_partitioning=true` (collection + `next_href`;
+  the OpenAPI spec deprecates the bare list). 429 → exponential backoff (1/2/4 s), 401 → one forced renew;
+  the matcher rejects `access` not in (None, `playable`).
+  Gotchas: API-app client ids get 403 on api-v2, and v1 `/tracks?q=` relevance is poor — so `sc_search()`
+  tries api-v2 with the public web client_id first (scraped from soundcloud.com, re-scraped on 401/403)
+  and falls back to the OAuth v1 path.
 - **iTunes previews**: `itunes_preview` (audio-ssl.itunes.apple.com) — unsigned, no expiry, CORS `*`.
   Baked by `find_itunes_preview()` (strict matcher, same style of gates). Used when there is no `sc_url`.
 - **Deezer previews** are signed (`?hdnea=`) and die after ~15 min (measured: exp = now + 14.9 min);
